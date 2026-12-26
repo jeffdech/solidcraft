@@ -2141,7 +2141,7 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 
 /// A spline surface whose first and last control lines along one parameter are the same to
 /// within `tol` (mm) but not exactly (a file that closes a surface on itself to its own
-/// uncertainty, not to the last digit), with those two lines made one, their mean. The
+/// uncertainty, not to the last digit), with those two lines made one. The
 /// outward-rounded displacement bound includes the control points and weights. A face on
 /// the repaired surface reads as on any
 /// closed surface (a seam where its loops wind round it, its pcurves on one side of where the
@@ -2286,8 +2286,45 @@ fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart:
         }
         matches_profile(&line).then_some(line)
     };
+    let displacement = |moved: f64, weights: f64| next_up(moved + if weights == 0.0 { 0.0 } else { next_up(weights * size) });
+    // A straight seam has no interior control to anchor its weight scale.
+    // Keep the end whose weight ratio matches a strict majority of the
+    // interior rows, so one noisy interior row cannot veto the clean end.
+    // If both ends are noisy, require a common interior ratio and a unique
+    // pair of interior weights bracketed by the two ends.
+    let straight = || {
+        let supported = |line: &[[f64; 4]]| interior().filter(|row| proportional(line, row)).count() > interior().len() / 2;
+        let line = match (supported(a), supported(b)) {
+            (true, false) => a.clone(),
+            (false, true) => b.clone(),
+            (false, false) if matches_profile(mid) => {
+                let mut candidates =
+                    interior().filter(|row| a.iter().zip(b).zip(*row).all(|((x, y), w)| x[3].min(y[3]) <= w[3] && w[3] <= x[3].max(y[3])));
+                let profile = candidates.next()?;
+                if candidates.any(|row| row.iter().zip(profile).any(|(p, q)| p[3] != q[3])) {
+                    return None;
+                }
+                let mut line = Vec::new();
+                for ((x, y), w) in a.iter().zip(b).zip(profile) {
+                    let p = point(&mean(x, y))?;
+                    line.push([p.x * w[3], p.y * w[3], p.z * w[3], w[3]]);
+                }
+                line
+            }
+            _ => return None,
+        };
+        let (mut moved, mut weights) = (0.0_f64, 0.0_f64);
+        for (old, new) in a.iter().zip(&line).chain(b.iter().zip(&line)) {
+            let p = point(old)?;
+            moved = moved.max(seam_displacement_upper(*old, *new, [p.x, p.y, p.z])?);
+            weights = weights.max(next_up(next_up((old[3] - new[3]).abs()) / new[3]));
+        }
+        (displacement(moved, weights) <= tol).then_some(line)
+    };
     // Even a small common factor is evidence of a distinct row scale.
-    let copy = if pole_seam && (scale == 1. || ((scale - 1.).abs() <= 1e-9 && !proportional(a, b))) {
+    let copy = if a.len() == 2 && !proportional(a, b) {
+        straight()
+    } else if pole_seam && (scale == 1. || ((scale - 1.).abs() <= 1e-9 && !proportional(a, b))) {
         match (matches_profile(a), matches_profile(b)) {
             (true, true) if pole_gap(b)? < pole_gap(a)? => Some(b.clone()),
             (true, _) => Some(a.clone()),
@@ -2338,8 +2375,7 @@ fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart:
     // most the relative weight change times the net's diameter. Then moving the
     // points contributes at most the largest point displacement. The stored minimum
     // is exact, while the weight differences and the arithmetic round outward here.
-    let weight_movement = if weights == 0.0 { 0.0 } else { next_up(weights * size) };
-    let movement = next_up(moved + weight_movement);
+    let movement = displacement(moved, weights);
     // Even at identical Cartesian controls, nonproportional weights change
     // the boundary curve. An explicit seam edge needs the two curves to agree.
     let weights_differ = weights > 0.0 && (known.is_some() || !proportional(a, b));

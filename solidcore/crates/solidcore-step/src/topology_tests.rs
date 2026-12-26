@@ -3364,6 +3364,235 @@ fn rational_spline_cylinder(w: &mut W, r: f64, z0: f64, z1: f64, quarters: usize
     ))
 }
 
+const TUBE_R: f64 = 30.441;
+const TUBE_H: f64 = 26.6451;
+const TUBE_WEIGHT: f64 = 1.0000000008808543;
+
+// Two controls along each generator. The first top weight is the one from
+// the reported tube. Apply additional errors before reversing or transposing.
+fn spline_tube((swap, reverse): (bool, bool), (origin, shift): (f64, f64), (minor, top_radius): (f64, f64), extra: &[(usize, usize, f64)]) -> Solid {
+    let (r, h) = (TUBE_R, TUBE_H);
+    let around = [(r, 0.), (r, minor), (0., minor), (-r, minor), (-r, 0.), (-r, -minor), (0., -minor), (r, -minor), (r, 0.)];
+    let mut w = W::default();
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    let (nu, nv, degrees, mult, knots) = if swap {
+        (2, 9, "1,2", "(2,2),(3,2,2,2,3)", "(0.,1.),(0.,1.,2.,3.,4.)")
+    } else {
+        (9, 2, "2,1", "(3,2,2,2,3),(2,2)", "(0.,1.,2.,3.,4.),(0.,1.)")
+    };
+    for u in 0..nu {
+        let (mut points, mut ws) = (Vec::new(), Vec::new());
+        for v in 0..nv {
+            let (i, j) = if swap { (v, u) } else { (u, v) };
+            let i = if reverse { 8 - i } else { i };
+            let (x, y) = around[i];
+            let (scale, z) = if j == 0 { (1., 0.) } else { (top_radius / r, h) };
+            let offset = if i == 0 { shift } else { 0. };
+            points.push(w.pt([origin + x * scale + offset, y * scale, z]));
+            let mut weight = if i % 2 == 0 { 1. } else { std::f64::consts::FRAC_1_SQRT_2 };
+            if (i, j) == (0, 1) {
+                weight = TUBE_WEIGHT;
+            }
+            for &(row, corner, delta) in extra {
+                if (i, j) == (row, corner) {
+                    weight += delta;
+                }
+            }
+            ws.push(real(weight));
+        }
+        rows.push(format!("({})", list(&points)));
+        weights.push(format!("({})", ws.join(",")));
+    }
+    let surface = w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE({degrees},({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS({mult},{knots},.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows.join(","),
+        weights.join(",")
+    ));
+    let bottom = [origin + r, 0., 0.];
+    let top = [origin + top_radius, 0., h];
+    let (a, b) = (w.vertex(bottom), w.vertex(top));
+    let seam = w.line_edge((a, bottom), (b, top), true, 1.);
+    let mut caps = Vec::new();
+    let mut ring = Vec::new();
+    for (vertex, radius, z, n) in [(a, r, 0., -1.), (b, top_radius, h, 1.)] {
+        if radius == 0. {
+            continue;
+        }
+        let centre = [origin, 0., z];
+        let axis = w.axis(centre, [0., 0., 1.], [1., 0., 0.]);
+        let curve = if minor == r {
+            w.add(format!("CIRCLE('',#{axis},{})", real(radius)))
+        } else {
+            w.add(format!("ELLIPSE('',#{axis},{},{})", real(radius), real(minor)))
+        };
+        let edge = w.add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{curve},.T.)"));
+        ring.push(w.oe(edge, n < 0.));
+        if n < 0. {
+            ring.push(w.oe(seam, true));
+        }
+        let cap = w.oe(edge, n > 0.);
+        let bound = w.bound(&[cap], true, true);
+        let plane = w.plane(centre, [0., 0., n], [1., 0., 0.]);
+        caps.push(w.face(&[bound], plane, true));
+    }
+    ring.push(w.oe(seam, false));
+    let bound = w.bound(&ring, true, true);
+    let mut faces = vec![w.face(&[bound], surface, swap == reverse)];
+    faces.extend(caps);
+    let shell = closed_shell(&mut w, &faces);
+    let id = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    one_solid(&w.file_with_uncertainty(&[id], 1e-6))
+}
+
+fn check_tube_operation(solid: &Solid, origin: f64, round: bool) {
+    use solidcore_ops::{Blend, Corners, blend};
+
+    let (r, h, wall) = (TUBE_R, TUBE_H, 3.0441);
+    let (body, _) = solidcore_ops::Body::from_record(&solid.brep, false).unwrap();
+    let order = body.own_order();
+    let top = body.face_at(&order, [origin, 0., h], 1e-6).unwrap().unwrap();
+    let removed = if round {
+        let rim = body.rim_edges(&order, &[top]).unwrap();
+        blend(&body, Blend::Round, &rim, &[wall], &[], Corners::Filled).unwrap();
+        // Revolve the corner square less its quarter disk about the tube axis.
+        2. * PI * wall * wall * ((r - wall) * (1. - PI / 4.) + wall / 6.)
+    } else {
+        solidcore_ops::shell(&body, &order, &[top], -wall).unwrap();
+        PI * (r - wall) * (r - wall) * (h - wall)
+    };
+    let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "round={round} {check:?}");
+    let want = PI * r * r * h - removed;
+    let got = body.volume(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * 2. * PI * r * (h + r), "{got} versus {want}");
+}
+
+fn check_tube_half(solid: &Solid, volume: f64) {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::check::CheckLevel;
+
+    let (body, _) = solidcore_ops::Body::from_record(&solid.brep, true).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let tool = solidcore_ops::make_box([-2. * TUBE_R, 0., -TUBE_H], [4. * TUBE_R, 2. * TUBE_R, 3. * TUBE_H]).unwrap();
+    let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let check = cut.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    let got = cut.mass_properties(1e-9).unwrap().volume;
+    assert!((got / (volume / 2.) - 1.).abs() < 1e-8, "{got} versus {}", volume / 2.);
+}
+
+#[test]
+fn tube_corner_weight_does_not_prevent_shell_or_fillet() {
+    for swap in [false, true] {
+        for reverse in [false, true] {
+            let solid = spline_tube((swap, reverse), (0., 0.), (TUBE_R, TUBE_R), &[]);
+            for round in [false, true] {
+                check_tube_operation(&solid, 0., round);
+            }
+        }
+    }
+}
+
+#[test]
+fn tube_corner_weight_survives_step_exchange() {
+    let solid = spline_tube((false, false), (0., 0.), (TUBE_R, TUBE_R), &[]);
+    let file = p21::parse(&written_keeping(&solid.brep, |_| true).text).unwrap();
+    let read = one_solid_with(&file, &KernelTrims);
+    check_tube_operation(&read, 0., false);
+    check_tube_operation(&read, 0., true);
+    check_tube_half(&read, PI * TUBE_R * TUBE_R * TUBE_H);
+}
+
+#[test]
+fn tube_corner_weight_far_from_the_origin() {
+    let origin = 1e6;
+    let solid = spline_tube((false, false), (origin, 0.), (TUBE_R, TUBE_R), &[]);
+    for round in [false, true] {
+        check_tube_operation(&solid, origin, round);
+    }
+}
+
+fn noisy_tube(shift: f64, extra: &[(usize, usize, f64)]) -> Solid {
+    spline_tube((false, false), (0., shift), (TUBE_R, TUBE_R), extra)
+}
+
+#[test]
+fn tube_corner_weights_both_increased_on_one_row() {
+    let solid = noisy_tube(0., &[(0, 0, 5e-10)]);
+    for round in [false, true] {
+        check_tube_operation(&solid, 0., round);
+    }
+}
+
+#[test]
+fn tube_corner_weights_on_three_corners_shell() {
+    check_tube_operation(&noisy_tube(0., &[(0, 0, -5e-10), (8, 0, 5e-10)]), 0., false);
+}
+
+#[test]
+fn tube_corner_weights_on_three_corners_fillet() {
+    check_tube_operation(&noisy_tube(0., &[(0, 0, -5e-10), (8, 0, 5e-10)]), 0., true);
+}
+
+#[test]
+fn tube_corner_weights_on_opposite_rows() {
+    let solid = noisy_tube(0., &[(8, 0, 5e-10)]);
+    for round in [false, true] {
+        check_tube_operation(&solid, 0., round);
+    }
+}
+
+#[test]
+fn tube_corner_weights_on_one_row_shell() {
+    check_tube_operation(&noisy_tube(0., &[(0, 0, -5e-10)]), 0., false);
+}
+
+#[test]
+fn tube_corner_weights_on_one_row_fillet() {
+    check_tube_operation(&noisy_tube(0., &[(0, 0, -5e-10)]), 0., true);
+}
+
+#[test]
+fn tube_corner_and_interior_weight_shell() {
+    check_tube_operation(&noisy_tube(0., &[(4, 1, 5e-10)]), 0., false);
+}
+
+#[test]
+fn tube_corner_and_interior_weight_fillet() {
+    check_tube_operation(&noisy_tube(0., &[(4, 1, 5e-10)]), 0., true);
+}
+
+#[test]
+fn tube_corner_weight_and_shift_shell() {
+    check_tube_operation(&noisy_tube(1e-9, &[]), 0., false);
+}
+
+#[test]
+fn tube_corner_weight_and_shift_fillet() {
+    check_tube_operation(&noisy_tube(1e-9, &[]), 0., true);
+}
+
+#[test]
+fn tube_corner_weight_on_a_cone() {
+    let solid = spline_tube((false, false), (0., 0.), (TUBE_R, 0.), &[]);
+    check_tube_half(&solid, PI * TUBE_R * TUBE_R * TUBE_H / 3.);
+}
+
+#[test]
+fn tube_corner_weight_on_a_frustum() {
+    let (r, t) = (TUBE_R, TUBE_R / 2.);
+    let solid = spline_tube((false, false), (0., 0.), (r, t), &[]);
+    check_tube_half(&solid, PI * TUBE_H * (r * r + r * t + t * t) / 3.);
+}
+
+#[test]
+fn tube_corner_weight_on_an_elliptical_cylinder() {
+    let minor = TUBE_R / 2.;
+    let solid = spline_tube((false, false), (0., 0.), (minor, TUBE_R), &[]);
+    check_tube_half(&solid, PI * TUBE_R * minor * TUBE_H);
+}
+
 #[test]
 fn a_multi_turn_rational_bspline_cylinder_surface_maps_to_cylinder_and_builds_pcurves() {
     let radius = 4.2;
@@ -9108,6 +9337,42 @@ fn a_polynomial_seam_accepts_exactly_the_file_tolerance() {
     };
     assert!(Assembly::new(gap.next_down(), None).whole_spline(&patch, &[]).is_err());
     assert!(Assembly::new(gap, None).whole_spline(&patch, &[]).is_ok());
+}
+
+#[test]
+fn a_straight_seam_preserves_nonuniform_weights_and_distinct_row_scales() {
+    // Scaling both weights by the same factor leaves the boundary's rational
+    // parameterization unchanged. The scale still matters inside the surface.
+    let row = |x: f64, y: f64, a: f64, b: f64| vec![[x * a, y * a, 0., a], [x * b, y * b, 2. * b, b]];
+    for scale in [1. + 5e-10, 2.] {
+        let rows = vec![row(1., 0., 1., 0.5), row(-1., 1., 0.75, 1.), row(-1., -1., 1., 0.625), row(1., 0., scale, scale / 2.)];
+        let along = vec![0., 0., 1., 2., 3., 3.];
+        let across = vec![0., 0., 1., 1.];
+        for patch in [
+            BSurface::RationalSpline { u_knots: along.clone(), v_knots: across.clone(), homogeneous: rows.clone() },
+            BSurface::RationalSpline { u_knots: across, v_knots: along, homogeneous: transposed(&rows) },
+        ] {
+            assert!(closed_within(&patch, 1e-6).is_none(), "proportional ends need no repair");
+        }
+    }
+}
+
+#[test]
+fn a_straight_seam_keeps_the_clean_row_whichever_corner_was_rounded() {
+    let row = |x, y| vec![[x, y, 0., 1.], [x, y, 2., 1.]];
+    let rows = vec![row(1., 0.), row(-1., 1.), row(-1., -1.), row(1., 0.)];
+    let patch = |homogeneous| BSurface::RationalSpline { u_knots: vec![0., 0., 1., 2., 3., 3.], v_knots: vec![0., 0., 1., 1.], homogeneous };
+    for end in [0, 3] {
+        for corner in [0, 1] {
+            for delta in [-1.6e-9, 5e-10] {
+                let mut noisy = rows.clone();
+                noisy[end][corner] = noisy[end][corner].map(|v| v * (1. + delta));
+                let surface = patch(noisy);
+                assert_eq!(closed_within(&surface, 1e-6), Some(patch(rows.clone())));
+                assert!(closed_within(&surface, 1e-10).is_none());
+            }
+        }
+    }
 }
 
 #[test]
